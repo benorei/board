@@ -3,13 +3,14 @@ use slint::{Model, VecModel};
 use slint::Image;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use include_assets::{NamedArchive, include_dir};
 #[cfg(feature = "proxmobil3")]
 use {
     slint_backend_linuxfb::LinuxFbPlatformBuilder,
-    std::fs::File,
 };
 #[cfg(feature = "desktop")]
 use std::io;
@@ -22,8 +23,6 @@ use {
 static ARCHIVE: std::sync::LazyLock<NamedArchive> = std::sync::LazyLock::new(|| {
     return NamedArchive::load(include_dir!("assets"));
 });
-
-
 
 slint::slint! {
 import {LineEdit, TextEdit, StandardButton, HorizontalBox} from "std-widgets.slint";
@@ -254,11 +253,16 @@ fn refresh_display(state: &State) {
     }
 }
 
-fn main() {
-    let stop_ids: Vec<String> = Vec::new();
+fn log(file: &mut File, startup_time: Instant, message: String) {
+    file.write(&format!("{} {}\n", startup_time.elapsed().as_secs(), message).into_bytes()).unwrap();
+}
 
-    // let stop_name = args[0].clone();
-    // let stop_ids: Vec<String> = args[1..].to_vec();
+fn main() {
+    let mut log_file = File::create("log_board.txt").unwrap();
+    let startup_time = Instant::now();
+    log(&mut log_file, startup_time, "Startup".to_string());
+
+    let stop_ids: Vec<String> = Vec::new();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _tokio = rt.enter();
@@ -290,7 +294,6 @@ fn main() {
 
     #[cfg(feature = "proxmobil3")]
     state.main_ui.set_stop_name("Scan station NFC or QR to start".into());
-
 
     #[cfg(feature = "desktop")]
     state.main_ui.set_stop_name("Set stop from command line".into());
@@ -365,10 +368,11 @@ fn main() {
     #[cfg(feature = "proxmobil3")]
     thread::spawn(move || {
         use feigctrl::Feig;
-        use feigctrl::{Message::{UltralightCommand, ProxCardFunction}, MessageReply::UltralightReply};
+        use feigctrl::{Message::{UltralightCommand, ProxCardFunction, Status}, MessageReply::{UltralightReply, Heartbeat}};
         use feigctrl::ULSubcommand::{Read};
         use feigctrl::ULSubcommandReply::{CardEnteredField, ReadReply};
         use feigctrl::{NTAG, NTAGPayload};
+        log(&mut log_file, startup_time, "Begin NFC thread".to_string());
         
         loop {
             let mut nfc = Feig::new().expect("Couldn't set up NFC reader");
@@ -380,25 +384,43 @@ fn main() {
             loop {
                 // Is there a way to do this without so many nested match statements?
                 // On err, restart nfc interface
-                let Ok(res) = nfc.receive() else {break};
+                let Ok(res) = nfc.receive() else {
+                    log(&mut log_file, startup_time, "nfc.receive() failed".to_string());
+                    break;
+                };
+                log(&mut log_file, startup_time, "Matching reponse".to_string());
                 match res {
+                    Heartbeat(_) => {
+                        // Keeps reader alive
+                        nfc.send(Status).ok().unwrap();
+                    }
                     UltralightReply(reply) => {
                         match reply {
                             CardEnteredField(_) => {
                                 // Ask for card data
                                 nfc.send(UltralightCommand(Read{start_page: 0, num_pages: 135})).unwrap();
+                                log(&mut log_file, startup_time, "Asking for card data".to_string());
                             }
                             ReadReply(payload) => {
-                                let Ok(ntag) = NTAG::from(payload) else {continue};
+                                let Ok(ntag) = NTAG::from(payload) else {
+                                    log(&mut log_file, startup_time, "Couldn't convert payload to NTAG".to_string());
+                                    continue;
+                                };
+                                log(&mut log_file, startup_time, "Got NTAG".to_string());
                                 match ntag.records[0] {
                                     NTAGPayload::Text {lang: _, ref txt} => {
+                                        log(&mut log_file, startup_time, format!("got txt {txt}"));
                                         let info = txt.split_once(':');
-                                        if info == None {continue;}
+                                        if info == None {
+                                            log(&mut log_file, startup_time, "stop info is None".to_string());
+                                            continue;
+                                        }
                                         let info_u = info.unwrap();
 
                                         let stop_ids: Vec<String> = info_u.1.split_whitespace().map(str::to_owned).collect();
 
                                         if tx2.send((info_u.0.to_string(), stop_ids.clone())).is_err() {
+                                            log(&mut log_file, startup_time, "Couldn't send data over tx2".to_string());
                                             break; // async task has ended
                                         }
                                     }

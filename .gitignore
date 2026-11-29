@@ -7,3 +7,4 @@ systemd.md
 .cargo/config.private.toml
 board
 board_macos
+log_board.txt
