@@ -388,7 +388,6 @@ fn main() {
                     log(&mut log_file, startup_time, "nfc.receive() failed".to_string());
                     break;
                 };
-                log(&mut log_file, startup_time, "Matching reponse".to_string());
                 match res {
                     Heartbeat(_) => {
                         // Keeps reader alive
